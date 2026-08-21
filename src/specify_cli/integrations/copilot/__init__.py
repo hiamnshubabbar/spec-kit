@@ -287,7 +287,7 @@ class CopilotIntegration(IntegrationBase):
         if not skill_name:
             return content
 
-        return SkillsIntegration._inject_frontmatter_field(content, "mode", skill_name)
+        return SkillsIntegration._inject_frontmatter_flag(content, "mode", skill_name)
 
     def setup(
         self,

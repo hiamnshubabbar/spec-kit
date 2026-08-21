@@ -12,12 +12,26 @@ import hashlib
 import json
 import os
 import sys
-from datetime import datetime, timezone
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Iterable
+from typing import ClassVar, Iterable, Protocol, TypeVar
 
 import yaml
+
+EntryT = TypeVar("EntryT")
+
+
+class CatalogManager(Protocol[EntryT]):
+    """Protocol for managers participating in active catalog resolution."""
+
+    project_root: Path
+
+    def _validate_catalog_url(self, url: str) -> None:
+        ...
+
+    def _load_catalog_config(self, config_path: Path) -> list[EntryT] | None:
+        ...
 
 
 def make_request(url: str):
@@ -70,16 +84,16 @@ def get_url_cache_paths(
 
 
 def resolve_active_catalogs(
-    manager: Any,
+    manager: CatalogManager[EntryT],
     *,
     env_var: str,
     default_url: str,
     config_filename: str,
-    entry_class: type,
+    entry_class: type[EntryT],
     warning: str,
     custom_description: str,
-    builtins: Iterable[dict[str, Any]],
-) -> list[Any]:
+    builtins: Iterable[EntryT],
+) -> list[EntryT]:
     """Resolve a catalog stack from environment, project, user, or defaults."""
     if env_value := os.environ.get(env_var):
         catalog_url = env_value.strip()
@@ -109,7 +123,7 @@ def resolve_active_catalogs(
     if entries is not None:
         return entries
 
-    return [entry_class(**entry) for entry in builtins]
+    return list(builtins)
 
 
 @dataclass

@@ -8,7 +8,6 @@ without bloating the core framework.
 
 import json
 import hashlib
-import os
 import tempfile
 import zipfile
 import shutil
@@ -1829,20 +1828,20 @@ class ExtensionCatalog:
             ),
             custom_description="Custom catalog via SPECKIT_CATALOG_URL",
             builtins=[
-                {
-                    "url": self.DEFAULT_CATALOG_URL,
-                    "name": "default",
-                    "priority": 1,
-                    "install_allowed": True,
-                    "description": "Built-in catalog of installable extensions",
-                },
-                {
-                    "url": self.COMMUNITY_CATALOG_URL,
-                    "name": "community",
-                    "priority": 2,
-                    "install_allowed": False,
-                    "description": "Community-contributed extensions (discovery only)",
-                },
+                CatalogEntry(
+                    url=self.DEFAULT_CATALOG_URL,
+                    name="default",
+                    priority=1,
+                    install_allowed=True,
+                    description="Built-in catalog of installable extensions",
+                ),
+                CatalogEntry(
+                    url=self.COMMUNITY_CATALOG_URL,
+                    name="community",
+                    priority=2,
+                    install_allowed=False,
+                    description="Community-contributed extensions (discovery only)",
+                ),
             ],
         )
 

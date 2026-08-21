@@ -1957,20 +1957,20 @@ class PresetCatalog:
             ),
             custom_description="Custom catalog via SPECKIT_PRESET_CATALOG_URL",
             builtins=[
-                {
-                    "url": self.DEFAULT_CATALOG_URL,
-                    "name": "default",
-                    "priority": 1,
-                    "install_allowed": True,
-                    "description": "Built-in catalog of installable presets",
-                },
-                {
-                    "url": self.COMMUNITY_CATALOG_URL,
-                    "name": "community",
-                    "priority": 2,
-                    "install_allowed": False,
-                    "description": "Community-contributed presets (discovery only)",
-                },
+                PresetCatalogEntry(
+                    url=self.DEFAULT_CATALOG_URL,
+                    name="default",
+                    priority=1,
+                    install_allowed=True,
+                    description="Built-in catalog of installable presets",
+                ),
+                PresetCatalogEntry(
+                    url=self.COMMUNITY_CATALOG_URL,
+                    name="community",
+                    priority=2,
+                    install_allowed=False,
+                    description="Community-contributed presets (discovery only)",
+                ),
             ],
         )
 

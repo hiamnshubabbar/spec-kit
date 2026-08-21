@@ -35,7 +35,7 @@ import shlex
 import yaml
 from pathlib import Path
 
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 import typer
 from rich.panel import Panel
@@ -1473,6 +1473,32 @@ def _require_specify_project() -> Path:
     raise typer.Exit(1)
 
 
+class _CatalogCommandEntry(Protocol):
+    """Catalog entry fields rendered by the catalog CLI commands."""
+
+    name: str
+    priority: int
+    install_allowed: bool
+    description: str
+    url: str
+
+
+class _CatalogCommandCatalog(Protocol):
+    """Catalog manager surface used by the shared CLI helpers."""
+
+    def __init__(self, project_root: Path) -> None:
+        ...
+
+    def get_active_catalogs(self) -> list[_CatalogCommandEntry]:
+        ...
+
+    def _load_catalog_config(self, config_path: Path) -> object | None:
+        ...
+
+    def _validate_catalog_url(self, url: str) -> None:
+        ...
+
+
 def _update_integration_state_after_uninstall(
     project_root: Path,
     current: dict[str, Any],
@@ -1512,7 +1538,7 @@ def _update_integration_state_after_uninstall(
 
 def _catalog_list(
     project_root: Path,
-    catalog_class: type,
+    catalog_class: type[_CatalogCommandCatalog],
     error_class: type[Exception],
     config_filename: str,
     heading: str,
@@ -1569,7 +1595,7 @@ def _catalog_list(
 
 def _catalog_add(
     project_root: Path,
-    catalog_class: type,
+    catalog_class: type[_CatalogCommandCatalog],
     error_class: type[Exception],
     config_filename: str,
     duplicate_hint: str,

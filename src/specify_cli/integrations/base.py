@@ -18,7 +18,7 @@ import shutil
 from abc import ABC
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
@@ -137,11 +137,18 @@ class IntegrationBase(ABC):
         non-interactively using this integration's CLI tool, or ``None``
         if the integration does not support CLI dispatch.
 
-        Subclasses may override this when their CLI uses a different command
-        shape.
+        Subclasses for CLI-based integrations should override this.
         """
-        if not self.config or not self.config.get("requires_cli"):
-            return None
+        return None
+
+    def _default_exec_args(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        output_json: bool = True,
+    ) -> list[str]:
+        """Build the standard ``-p`` CLI invocation for dispatchable agents."""
         args = [self.key, "-p", prompt]
         if model:
             args.extend([self.model_flag, model])
@@ -918,6 +925,20 @@ class MarkdownIntegration(IntegrationBase):
     managed context section into the agent context file.
     """
 
+    def build_exec_args(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        output_json: bool = True,
+    ) -> list[str] | None:
+        """Build standard Markdown-agent CLI arguments."""
+        if not self.config or not self.config.get("requires_cli"):
+            return None
+        return self._default_exec_args(
+            prompt, model=model, output_json=output_json
+        )
+
     def setup(
         self,
         project_root: Path,
@@ -972,6 +993,20 @@ class TomlIntegration(IntegrationBase):
     """
 
     model_flag = "-m"
+
+    def build_exec_args(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        output_json: bool = True,
+    ) -> list[str] | None:
+        """Build standard TOML-agent CLI arguments."""
+        if not self.config or not self.config.get("requires_cli"):
+            return None
+        return self._default_exec_args(
+            prompt, model=model, output_json=output_json
+        )
 
     def command_filename(self, template_name: str) -> str:
         """TOML commands use ``.toml`` extension."""
@@ -1256,6 +1291,20 @@ class SkillsIntegration(IntegrationBase):
 
     invoke_separator = "-"
 
+    def build_exec_args(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        output_json: bool = True,
+    ) -> list[str] | None:
+        """Build standard skills-agent CLI arguments."""
+        if not self.config or not self.config.get("requires_cli"):
+            return None
+        return self._default_exec_args(
+            prompt, model=model, output_json=output_json
+        )
+
     def skills_dest(self, project_root: Path) -> Path:
         """Return the absolute path to the skills output directory.
 
@@ -1286,7 +1335,7 @@ class SkillsIntegration(IntegrationBase):
         return invocation
 
     @staticmethod
-    def _inject_frontmatter_field(
+    def _inject_frontmatter_flag(
         content: str, key: str, value: str = "true"
     ) -> str:
         """Insert a frontmatter field before the closing delimiter."""
@@ -1322,13 +1371,6 @@ class SkillsIntegration(IntegrationBase):
             out.append(line)
         return "".join(out)
 
-    @staticmethod
-    def _inject_frontmatter_flag(
-        content: str, key: str, value: str = "true"
-    ) -> str:
-        """Insert ``key: value`` before the closing frontmatter delimiter."""
-        return SkillsIntegration._inject_frontmatter_field(content, key, value)
-
     def post_process_skill_content(self, content: str) -> str:
         """Post-process a SKILL.md file's content after generation.
 
@@ -1346,7 +1388,7 @@ class SkillsIntegration(IntegrationBase):
         manifest: IntegrationManifest,
         *,
         skills_dir: Path | None = None,
-        extra_transform: Any = None,
+        extra_transform: Callable[[str, Path], str] | None = None,
     ) -> list[Path]:
         """Post-process generated SKILL.md files and update their manifest hashes."""
         resolved_skills_dir = (skills_dir or self.skills_dest(project_root)).resolve()
