@@ -97,6 +97,9 @@ class IntegrationBase(ABC):
     integration that sets this flag.
     """
 
+    model_flag: str = "--model"
+    """Flag used for selecting a model during CLI dispatch."""
+
     # -- Markers for managed context section ------------------------------
 
     CONTEXT_MARKER_START = "<!-- SPECKIT START -->"
@@ -310,6 +313,86 @@ class IntegrationBase(ABC):
             )
         subdir = self.config.get("commands_subdir", "commands")
         return project_root / folder / subdir
+
+    def _prepare_setup(
+        self,
+        project_root: Path,
+        manifest: IntegrationManifest,
+        destination: Path,
+        *,
+        destination_label: str = "Integration destination",
+        mkdir: bool = False,
+        mkdir_resolved: bool = True,
+        templates: list[Path] | None = None,
+        validate_manifest: bool = True,
+    ) -> tuple[list[Path], Path, Path]:
+        """Validate a setup destination and return templates and resolved paths."""
+        if templates is None:
+            templates = self.list_command_templates()
+        if not templates:
+            return [], project_root.resolve(), destination.resolve()
+
+        project_root_resolved = project_root.resolve()
+        if validate_manifest and manifest.project_root != project_root_resolved:
+            raise ValueError(
+                f"manifest.project_root ({manifest.project_root}) does not match "
+                f"project_root ({project_root_resolved})"
+            )
+
+        destination_resolved = destination.resolve()
+        try:
+            destination_resolved.relative_to(project_root_resolved)
+        except ValueError as exc:
+            raise ValueError(
+                f"{destination_label} {destination_resolved} escapes "
+                f"project root {project_root_resolved}"
+            ) from exc
+        if mkdir:
+            (destination_resolved if mkdir_resolved else destination).mkdir(
+                parents=True, exist_ok=True
+            )
+        return templates, project_root_resolved, destination_resolved
+
+    def _arg_placeholder(self, default: str) -> str:
+        """Return this integration's configured argument placeholder."""
+        if self.registrar_config:
+            return self.registrar_config.get("args", default)
+        return default
+
+    @staticmethod
+    def _split_frontmatter(content: str) -> tuple[str, str]:
+        """Split YAML frontmatter from the remaining body content."""
+        if not content.startswith("---"):
+            return "", content
+
+        lines = content.splitlines(keepends=True)
+        if not lines or lines[0].rstrip("\r\n") != "---":
+            return "", content
+
+        frontmatter_end = -1
+        for i, line in enumerate(lines[1:], start=1):
+            if line.rstrip("\r\n") == "---":
+                frontmatter_end = i
+                break
+
+        if frontmatter_end == -1:
+            return "", content
+
+        frontmatter = "".join(lines[1:frontmatter_end])
+        body = "".join(lines[frontmatter_end + 1 :])
+        return frontmatter, body
+
+    @staticmethod
+    def _parse_frontmatter(content: str) -> dict[str, Any]:
+        """Parse YAML frontmatter, returning an empty mapping on failure."""
+        frontmatter_text, _ = IntegrationBase._split_frontmatter(content)
+        if not frontmatter_text:
+            return {}
+        try:
+            frontmatter = yaml.safe_load(frontmatter_text) or {}
+        except yaml.YAMLError:
+            return {}
+        return frontmatter if isinstance(frontmatter, dict) else {}
 
     # -- File operations — granular primitives for setup() ----------------
 
@@ -751,25 +834,11 @@ class IntegrationBase(ABC):
         and call ``process_template()`` in their own loop — see
         ``CopilotIntegration`` for an example.
         """
-        templates = self.list_command_templates()
-        if not templates:
-            return []
-
-        project_root_resolved = project_root.resolve()
-        if manifest.project_root != project_root_resolved:
-            raise ValueError(
-                f"manifest.project_root ({manifest.project_root}) does not match "
-                f"project_root ({project_root_resolved})"
-            )
-
-        dest = self.commands_dest(project_root).resolve()
-        try:
-            dest.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Integration destination {dest} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
+        templates, _, dest = self._prepare_setup(
+            project_root,
+            manifest,
+            self.commands_dest(project_root),
+        )
 
         created: list[Path] = []
 
@@ -841,22 +910,6 @@ class MarkdownIntegration(IntegrationBase):
     managed context section into the agent context file.
     """
 
-    def build_exec_args(
-        self,
-        prompt: str,
-        *,
-        model: str | None = None,
-        output_json: bool = True,
-    ) -> list[str] | None:
-        if not self.config or not self.config.get("requires_cli"):
-            return None
-        args = [self.key, "-p", prompt]
-        if model:
-            args.extend(["--model", model])
-        if output_json:
-            args.extend(["--output-format", "json"])
-        return args
-
     def setup(
         self,
         project_root: Path,
@@ -864,33 +917,15 @@ class MarkdownIntegration(IntegrationBase):
         parsed_options: dict[str, Any] | None = None,
         **opts: Any,
     ) -> list[Path]:
-        templates = self.list_command_templates()
-        if not templates:
-            return []
-
-        project_root_resolved = project_root.resolve()
-        if manifest.project_root != project_root_resolved:
-            raise ValueError(
-                f"manifest.project_root ({manifest.project_root}) does not match "
-                f"project_root ({project_root_resolved})"
-            )
-
-        dest = self.commands_dest(project_root).resolve()
-        try:
-            dest.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Integration destination {dest} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
-        dest.mkdir(parents=True, exist_ok=True)
+        templates, _, dest = self._prepare_setup(
+            project_root,
+            manifest,
+            self.commands_dest(project_root),
+            mkdir=True,
+        )
 
         script_type = opts.get("script_type", "sh")
-        arg_placeholder = (
-            self.registrar_config.get("args", "$ARGUMENTS")
-            if self.registrar_config
-            else "$ARGUMENTS"
-        )
+        arg_placeholder = self._arg_placeholder("$ARGUMENTS")
         created: list[Path] = []
 
         for src_file in templates:
@@ -928,21 +963,7 @@ class TomlIntegration(IntegrationBase):
     TOML format (``description`` key + ``prompt`` multiline string).
     """
 
-    def build_exec_args(
-        self,
-        prompt: str,
-        *,
-        model: str | None = None,
-        output_json: bool = True,
-    ) -> list[str] | None:
-        if not self.config or not self.config.get("requires_cli"):
-            return None
-        args = [self.key, "-p", prompt]
-        if model:
-            args.extend(["-m", model])
-        if output_json:
-            args.extend(["--output-format", "json"])
-        return args
+    model_flag = "-m"
 
     def command_filename(self, template_name: str) -> str:
         """TOML commands use ``.toml`` extension."""
@@ -957,49 +978,12 @@ class TomlIntegration(IntegrationBase):
         raw text.
         """
 
-        frontmatter_text, _ = TomlIntegration._split_frontmatter(content)
-        if not frontmatter_text:
-            return ""
-        try:
-            frontmatter = yaml.safe_load(frontmatter_text) or {}
-        except yaml.YAMLError:
-            return ""
-
-        if not isinstance(frontmatter, dict):
-            return ""
+        frontmatter = TomlIntegration._parse_frontmatter(content)
 
         description = frontmatter.get("description", "")
         if isinstance(description, str):
             return description
         return ""
-
-    @staticmethod
-    def _split_frontmatter(content: str) -> tuple[str, str]:
-        """Split YAML frontmatter from the remaining content.
-
-        Returns ``("", content)`` when no complete frontmatter block is
-        present. The body is preserved exactly as written so prompt text
-        keeps its intended formatting.
-        """
-        if not content.startswith("---"):
-            return "", content
-
-        lines = content.splitlines(keepends=True)
-        if not lines or lines[0].rstrip("\r\n") != "---":
-            return "", content
-
-        frontmatter_end = -1
-        for i, line in enumerate(lines[1:], start=1):
-            if line.rstrip("\r\n") == "---":
-                frontmatter_end = i
-                break
-
-        if frontmatter_end == -1:
-            return "", content
-
-        frontmatter = "".join(lines[1:frontmatter_end])
-        body = "".join(lines[frontmatter_end + 1 :])
-        return frontmatter, body
 
     @staticmethod
     def _render_toml_string(value: str) -> str:
@@ -1068,33 +1052,15 @@ class TomlIntegration(IntegrationBase):
         parsed_options: dict[str, Any] | None = None,
         **opts: Any,
     ) -> list[Path]:
-        templates = self.list_command_templates()
-        if not templates:
-            return []
-
-        project_root_resolved = project_root.resolve()
-        if manifest.project_root != project_root_resolved:
-            raise ValueError(
-                f"manifest.project_root ({manifest.project_root}) does not match "
-                f"project_root ({project_root_resolved})"
-            )
-
-        dest = self.commands_dest(project_root).resolve()
-        try:
-            dest.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Integration destination {dest} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
-        dest.mkdir(parents=True, exist_ok=True)
+        templates, _, dest = self._prepare_setup(
+            project_root,
+            manifest,
+            self.commands_dest(project_root),
+            mkdir=True,
+        )
 
         script_type = opts.get("script_type", "sh")
-        arg_placeholder = (
-            self.registrar_config.get("args", "{{args}}")
-            if self.registrar_config
-            else "{{args}}"
-        )
+        arg_placeholder = self._arg_placeholder("{{args}}")
         created: list[Path] = []
 
         for src_file in templates:
@@ -1142,53 +1108,7 @@ class YamlIntegration(IntegrationBase):
     @staticmethod
     def _extract_frontmatter(content: str) -> dict[str, Any]:
         """Extract frontmatter as a dict from YAML frontmatter block."""
-
-        if not content.startswith("---"):
-            return {}
-
-        lines = content.splitlines(keepends=True)
-        if not lines or lines[0].rstrip("\r\n") != "---":
-            return {}
-
-        frontmatter_end = -1
-        for i, line in enumerate(lines[1:], start=1):
-            if line.rstrip("\r\n") == "---":
-                frontmatter_end = i
-                break
-
-        if frontmatter_end == -1:
-            return {}
-
-        frontmatter_text = "".join(lines[1:frontmatter_end])
-        try:
-            fm = yaml.safe_load(frontmatter_text) or {}
-        except yaml.YAMLError:
-            return {}
-
-        return fm if isinstance(fm, dict) else {}
-
-    @staticmethod
-    def _split_frontmatter(content: str) -> tuple[str, str]:
-        """Split YAML frontmatter from the remaining body content."""
-        if not content.startswith("---"):
-            return "", content
-
-        lines = content.splitlines(keepends=True)
-        if not lines or lines[0].rstrip("\r\n") != "---":
-            return "", content
-
-        frontmatter_end = -1
-        for i, line in enumerate(lines[1:], start=1):
-            if line.rstrip("\r\n") == "---":
-                frontmatter_end = i
-                break
-
-        if frontmatter_end == -1:
-            return "", content
-
-        frontmatter = "".join(lines[1:frontmatter_end])
-        body = "".join(lines[frontmatter_end + 1 :])
-        return frontmatter, body
+        return YamlIntegration._parse_frontmatter(content)
 
     @staticmethod
     def _human_title(identifier: str) -> str:
@@ -1263,33 +1183,15 @@ class YamlIntegration(IntegrationBase):
         parsed_options: dict[str, Any] | None = None,
         **opts: Any,
     ) -> list[Path]:
-        templates = self.list_command_templates()
-        if not templates:
-            return []
-
-        project_root_resolved = project_root.resolve()
-        if manifest.project_root != project_root_resolved:
-            raise ValueError(
-                f"manifest.project_root ({manifest.project_root}) does not match "
-                f"project_root ({project_root_resolved})"
-            )
-
-        dest = self.commands_dest(project_root).resolve()
-        try:
-            dest.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Integration destination {dest} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
-        dest.mkdir(parents=True, exist_ok=True)
+        templates, _, dest = self._prepare_setup(
+            project_root,
+            manifest,
+            self.commands_dest(project_root),
+            mkdir=True,
+        )
 
         script_type = opts.get("script_type", "sh")
-        arg_placeholder = (
-            self.registrar_config.get("args", "{{args}}")
-            if self.registrar_config
-            else "{{args}}"
-        )
+        arg_placeholder = self._arg_placeholder("{{args}}")
         created: list[Path] = []
 
         for src_file in templates:
@@ -1346,22 +1248,6 @@ class SkillsIntegration(IntegrationBase):
 
     invoke_separator = "-"
 
-    def build_exec_args(
-        self,
-        prompt: str,
-        *,
-        model: str | None = None,
-        output_json: bool = True,
-    ) -> list[str] | None:
-        if not self.config or not self.config.get("requires_cli"):
-            return None
-        args = [self.key, "-p", prompt]
-        if model:
-            args.extend(["--model", model])
-        if output_json:
-            args.extend(["--output-format", "json"])
-        return args
-
     def skills_dest(self, project_root: Path) -> Path:
         """Return the absolute path to the skills output directory.
 
@@ -1391,6 +1277,50 @@ class SkillsIntegration(IntegrationBase):
             invocation = f"{invocation} {args}"
         return invocation
 
+    @staticmethod
+    def _inject_frontmatter_field(
+        content: str, key: str, value: str = "true"
+    ) -> str:
+        """Insert a frontmatter field before the closing delimiter."""
+        lines = content.splitlines(keepends=True)
+
+        dash_count = 0
+        for line in lines:
+            stripped = line.rstrip("\n\r")
+            if stripped == "---":
+                dash_count += 1
+                if dash_count == 2:
+                    break
+                continue
+            if dash_count == 1 and stripped.startswith(f"{key}:"):
+                return content
+
+        out: list[str] = []
+        dash_count = 0
+        injected = False
+        for line in lines:
+            stripped = line.rstrip("\n\r")
+            if stripped == "---":
+                dash_count += 1
+                if dash_count == 2 and not injected:
+                    if line.endswith("\r\n"):
+                        eol = "\r\n"
+                    elif line.endswith("\n"):
+                        eol = "\n"
+                    else:
+                        eol = ""
+                    out.append(f"{key}: {value}{eol}")
+                    injected = True
+            out.append(line)
+        return "".join(out)
+
+    @staticmethod
+    def _inject_frontmatter_flag(
+        content: str, key: str, value: str = "true"
+    ) -> str:
+        """Insert ``key: value`` before the closing frontmatter delimiter."""
+        return SkillsIntegration._inject_frontmatter_field(content, key, value)
+
     def post_process_skill_content(self, content: str) -> str:
         """Post-process a SKILL.md file's content after generation.
 
@@ -1400,6 +1330,34 @@ class SkillsIntegration(IntegrationBase):
         unchanged.  Subclasses may override — see ``ClaudeIntegration``.
         """
         return content
+
+    def _post_process_created_skills(
+        self,
+        created: list[Path],
+        project_root: Path,
+        manifest: IntegrationManifest,
+        *,
+        skills_dir: Path | None = None,
+        extra_transform: Any = None,
+    ) -> list[Path]:
+        """Post-process generated SKILL.md files and update their manifest hashes."""
+        resolved_skills_dir = (skills_dir or self.skills_dest(project_root)).resolve()
+        for path in created:
+            try:
+                path.resolve().relative_to(resolved_skills_dir)
+            except ValueError:
+                continue
+            if path.name != "SKILL.md":
+                continue
+
+            content = path.read_bytes().decode("utf-8")
+            updated = self.post_process_skill_content(content)
+            if extra_transform is not None:
+                updated = extra_transform(updated, path)
+            if updated != content:
+                path.write_bytes(updated.encode("utf-8"))
+                self.record_file_in_manifest(path, project_root, manifest)
+        return created
 
     def setup(
         self,
@@ -1415,32 +1373,15 @@ class SkillsIntegration(IntegrationBase):
         ``name``, ``description``, ``compatibility``, and ``metadata``.
         """
 
-        templates = self.list_command_templates()
-        if not templates:
-            return []
-
-        project_root_resolved = project_root.resolve()
-        if manifest.project_root != project_root_resolved:
-            raise ValueError(
-                f"manifest.project_root ({manifest.project_root}) does not match "
-                f"project_root ({project_root_resolved})"
-            )
-
-        skills_dir = self.skills_dest(project_root).resolve()
-        try:
-            skills_dir.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Skills destination {skills_dir} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
+        templates, _, skills_dir = self._prepare_setup(
+            project_root,
+            manifest,
+            self.skills_dest(project_root),
+            destination_label="Skills destination",
+        )
 
         script_type = opts.get("script_type", "sh")
-        arg_placeholder = (
-            self.registrar_config.get("args", "$ARGUMENTS")
-            if self.registrar_config
-            else "$ARGUMENTS"
-        )
+        arg_placeholder = self._arg_placeholder("$ARGUMENTS")
         created: list[Path] = []
 
         for src_file in templates:
