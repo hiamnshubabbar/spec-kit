@@ -14,6 +14,7 @@ import os
 import tempfile
 import zipfile
 import shutil
+import warnings as _warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Dict, List, Any
@@ -766,6 +767,9 @@ class PresetManager:
                         if ext_manifest_path.exists():
                             try:
                                 from .extensions import ExtensionManifest
+                                from .extensions import (
+                                    ValidationError as ExtValidationError,
+                                )
                                 ext_manifest = ExtensionManifest(ext_manifest_path)
                                 # Filter to only the command being reconciled
                                 matching_cmds = [
@@ -779,10 +783,13 @@ class PresetManager:
                                         context_note=f"\n<!-- Extension: {ext_id} -->\n<!-- Config: .specify/extensions/{ext_id}/ -->\n",
                                     )
                                     registered = True
-                            except Exception:
-                                # Extension registration failed; fall back to
-                                # generic path-based registration below.
-                                pass
+                            except (OSError, UnicodeDecodeError, yaml.YAMLError, ExtValidationError) as exc:
+                                _warnings.warn(
+                                    f"Could not register command '{cmd_name}' via extension "
+                                    f"'{ext_id}': {exc}. Registration fell back to generic "
+                                    "path-based registration.",
+                                    stacklevel=2,
+                                )
                     if not registered:
                         source_id = source.split(":", 1)[1].split(" ", 1)[0] if source.startswith("extension:") else source
                         self._register_command_from_path(
@@ -890,6 +897,7 @@ class PresetManager:
         if source_id and not source_id.startswith("preset:"):
             try:
                 from .extensions import ExtensionManifest
+                from .extensions import ValidationError as ExtValidationError
                 for ext_dir in (self.project_root / ".specify" / "extensions").iterdir():
                     if not ext_dir.is_dir():
                         continue
@@ -904,8 +912,13 @@ class PresetManager:
                                         cmd_tmpl["aliases"] = aliases
                                     break
                         break
-            except Exception:
-                pass  # best-effort alias loading
+            except (OSError, UnicodeDecodeError, yaml.YAMLError, ExtValidationError) as exc:
+                _warnings.warn(
+                    f"Aliases for command '{cmd_name}' could not be loaded from "
+                    f"extension manifest '{source_id}': {exc}; aliases will not "
+                    "be registered.",
+                    stacklevel=2,
+                )
         self._register_for_non_skill_agents(
             registrar, [cmd_tmpl], source_id, cmd_path.parent
         )
@@ -1075,8 +1088,12 @@ class PresetManager:
                     if integration is not None and hasattr(integration, "post_process_skill_content"):
                         skill_content = integration.post_process_skill_content(skill_content)
                     skill_file.write_text(skill_content, encoding="utf-8")
-                except Exception:
-                    pass  # best-effort override skill restoration
+                except (ImportError, OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+                    _warnings.warn(
+                        f"Could not restore skill '{skill_name}' for command "
+                        f"'{cmd_name}': {exc}. The skill file may be missing or stale.",
+                        stacklevel=2,
+                    )
 
         # Register skills only for the specific commands being reconciled,
         # not all commands in each winning preset's manifest.
@@ -2038,7 +2055,7 @@ class PresetCatalog:
         if not force_refresh and self._is_url_cache_valid(entry.url):
             try:
                 return json.loads(cache_file.read_text())
-            except json.JSONDecodeError:
+            except (OSError, UnicodeDecodeError, ValueError):
                 pass
 
         try:
@@ -2130,7 +2147,7 @@ class PresetCatalog:
                 metadata = json.loads(self.cache_metadata_file.read_text())
                 if metadata.get("catalog_url") == catalog_url:
                     return json.loads(self.cache_file.read_text())
-            except (json.JSONDecodeError, OSError):
+            except (OSError, UnicodeDecodeError, ValueError):
                 # Cache is corrupt or unreadable; fall through to network fetch
                 pass
 

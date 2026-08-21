@@ -183,8 +183,13 @@ def handle_vscode_settings(sub_item, dest_file, rel_path, verbose=False, tracker
             shutil.copy2(sub_item, dest_file)
             log("Copied (no existing settings.json):", "blue")
 
-    except Exception as e:
-        log(f"Warning: Could not merge settings: {e}", "yellow")
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        message = f"Warning: Could not merge settings: {e}"
+        if tracker:
+            tracker.add("vscode-settings", "VS Code settings")
+            tracker.error("vscode-settings", message)
+        else:
+            console.print(f"[yellow]{message}[/yellow]")
         if not dest_file.exists():
             shutil.copy2(sub_item, dest_file)
 
@@ -219,16 +224,14 @@ def merge_json_files(existing_path: Path, new_content: Any, verbose: bool = Fals
         except FileNotFoundError:
             # Handle race condition where file is deleted after exists() check
             exists = False
-        except Exception as e:
-            if verbose:
-                console.print(f"[yellow]Warning: Could not read or parse existing JSON in {existing_path.name} ({e}).[/yellow]")
+        except (OSError, UnicodeDecodeError, ValueError) as e:
+            console.print(f"[yellow]Warning: Could not read or parse existing JSON in {existing_path.name} ({e}).[/yellow]")
             # Skip merge to preserve existing file if unparseable or inaccessible (e.g. PermissionError)
             return None
 
     # Validate template content
     if not isinstance(new_content, dict):
-        if verbose:
-            console.print(f"[yellow]Warning: Template content for {existing_path.name} is not a dictionary. Preserving existing settings.[/yellow]")
+        console.print(f"[yellow]Warning: Template content for {existing_path.name} is not a dictionary. Preserving existing settings.[/yellow]")
         return None
 
     if not exists:
@@ -236,8 +239,7 @@ def merge_json_files(existing_path: Path, new_content: Any, verbose: bool = Fals
 
     # If existing content parsed but is not a dict, skip merge to avoid data loss
     if not isinstance(existing_content, dict):
-        if verbose:
-            console.print(f"[yellow]Warning: Existing JSON in {existing_path.name} is not an object. Skipping merge to avoid data loss.[/yellow]")
+        console.print(f"[yellow]Warning: Existing JSON in {existing_path.name} is not an object. Skipping merge to avoid data loss.[/yellow]")
         return None
 
     def deep_merge_polite(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:

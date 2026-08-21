@@ -7,6 +7,7 @@ layer, not out of it, to avoid circular imports.
 """
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 
 import readchar
@@ -79,8 +80,12 @@ class StepTracker:
         if self._refresh_cb:
             try:
                 self._refresh_cb()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._refresh_cb = None
+                warnings.warn(
+                    f"Live refresh callback failed: {exc}. Live refresh has been disabled.",
+                    stacklevel=2,
+                )
 
     def render(self):
         tree = Tree(f"[cyan]{self.title}[/cyan]", guide_style="grey50")

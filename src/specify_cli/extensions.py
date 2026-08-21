@@ -13,6 +13,7 @@ import tempfile
 import zipfile
 import shutil
 import copy
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Callable, Set
@@ -1906,7 +1907,7 @@ class ExtensionCatalog:
         if is_valid:
             try:
                 return json.loads(cache_file.read_text())
-            except json.JSONDecodeError:
+            except (OSError, UnicodeDecodeError, ValueError):
                 pass
 
         # Fetch from network
@@ -2018,7 +2019,7 @@ class ExtensionCatalog:
         if not force_refresh and self.is_cache_valid():
             try:
                 return json.loads(self.cache_file.read_text())
-            except json.JSONDecodeError:
+            except (OSError, UnicodeDecodeError, ValueError):
                 pass  # Fall through to network fetch
 
         # Fetch from network
@@ -2763,8 +2764,13 @@ class HookExecutor:
         # Parse and evaluate condition
         try:
             return self._evaluate_condition(condition, hook.get("extension"))
-        except Exception:
+        except (OSError, yaml.YAMLError, ValueError, re.error) as exc:
             # If condition evaluation fails, default to not executing
+            warnings.warn(
+                f"Could not evaluate condition '{condition}' for hook from "
+                f"extension '{hook.get('extension')}': {exc}. The hook will be skipped.",
+                stacklevel=2,
+            )
             return False
 
     def _evaluate_condition(self, condition: str, extension_id: Optional[str]) -> bool:
