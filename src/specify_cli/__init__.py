@@ -1473,6 +1473,202 @@ def _require_specify_project() -> Path:
     raise typer.Exit(1)
 
 
+def _update_integration_state_after_uninstall(
+    project_root: Path,
+    current: dict[str, Any],
+    default_key: str | None,
+    installed_keys: list[str],
+    key: str,
+) -> None:
+    """Select a remaining default and persist integration uninstall state."""
+    from .integrations import get_integration
+
+    remaining = [installed for installed in installed_keys if installed != key]
+    new_default = default_key if default_key != key else (remaining[0] if remaining else None)
+    if remaining:
+        if default_key == key and new_default and (new_integration := get_integration(new_default)):
+            raw_options, parsed_options = _resolve_integration_options(
+                new_integration, current, new_default, None
+            )
+            _set_default_integration_or_exit(
+                project_root,
+                current,
+                new_default,
+                new_integration,
+                remaining,
+                raw_options=raw_options,
+                parsed_options=parsed_options,
+            )
+        else:
+            _write_integration_json(
+                project_root, new_default, remaining, _integration_settings(current)
+            )
+    else:
+        _remove_integration_json(project_root)
+
+    if default_key == key:
+        _clear_init_options_for_integration(project_root, key)
+
+
+def _catalog_list(
+    project_root: Path,
+    catalog_class: type,
+    error_class: type[Exception],
+    config_filename: str,
+    heading: str,
+    env_var: str,
+) -> None:
+    """List active catalogs using the extension/preset catalog conventions."""
+    catalog = catalog_class(project_root)
+    try:
+        active_catalogs = catalog.get_active_catalogs()
+    except error_class as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+    console.print(f"\n[bold cyan]{heading}:[/bold cyan]\n")
+    for entry in active_catalogs:
+        install_str = (
+            "[green]install allowed[/green]"
+            if entry.install_allowed
+            else "[yellow]discovery only[/yellow]"
+        )
+        console.print(f"  [bold]{entry.name}[/bold] (priority {entry.priority})")
+        if entry.description:
+            console.print(f"     {entry.description}")
+        console.print(f"     URL: {entry.url}")
+        console.print(f"     Install: {install_str}")
+        console.print()
+
+    config_path = project_root / ".specify" / config_filename
+    user_config_path = Path.home() / ".specify" / config_filename
+    if os.environ.get(env_var):
+        console.print(
+            f"[dim]Catalog configured via {env_var} environment variable.[/dim]"
+        )
+    else:
+        try:
+            proj_loaded = config_path.exists() and catalog._load_catalog_config(config_path) is not None
+        except error_class:
+            proj_loaded = False
+        if proj_loaded:
+            console.print(f"[dim]Config: {_display_project_path(project_root, config_path)}[/dim]")
+        else:
+            try:
+                user_loaded = user_config_path.exists() and catalog._load_catalog_config(user_config_path) is not None
+            except error_class:
+                user_loaded = False
+            if user_loaded:
+                console.print(f"[dim]Config: ~/.specify/{config_filename}[/dim]")
+            else:
+                console.print("[dim]Using built-in default catalog stack.[/dim]")
+                console.print(
+                    f"[dim]Add .specify/{config_filename} to customize.[/dim]"
+                )
+
+
+def _catalog_add(
+    project_root: Path,
+    catalog_class: type,
+    error_class: type[Exception],
+    config_filename: str,
+    duplicate_hint: str,
+    url: str,
+    name: str,
+    priority: int,
+    install_allowed: bool,
+    description: str,
+) -> None:
+    """Add a catalog entry to a project catalog configuration."""
+    specify_dir = project_root / ".specify"
+    tmp_catalog = catalog_class(project_root)
+    try:
+        tmp_catalog._validate_catalog_url(url)
+    except error_class as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+    config_path = specify_dir / config_filename
+    if config_path.exists():
+        try:
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        except Exception as e:
+            config_label = _display_project_path(project_root, config_path)
+            console.print(f"[red]Error:[/red] Failed to read {config_label}: {e}")
+            raise typer.Exit(1)
+    else:
+        config = {}
+
+    catalogs = config.get("catalogs", [])
+    if not isinstance(catalogs, list):
+        console.print("[red]Error:[/red] Invalid catalog config: 'catalogs' must be a list.")
+        raise typer.Exit(1)
+
+    for existing in catalogs:
+        if isinstance(existing, dict) and existing.get("name") == name:
+            console.print(f"[yellow]Warning:[/yellow] A catalog named '{name}' already exists.")
+            console.print(f"Use 'specify {duplicate_hint} catalog remove' first, or choose a different name.")
+            raise typer.Exit(1)
+
+    catalogs.append({
+        "name": name,
+        "url": url,
+        "priority": priority,
+        "install_allowed": install_allowed,
+        "description": description,
+    })
+    config["catalogs"] = catalogs
+    config_path.write_text(
+        yaml.dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    install_label = "install allowed" if install_allowed else "discovery only"
+    console.print(f"\n[green]✓[/green] Added catalog '[bold]{name}[/bold]' ({install_label})")
+    console.print(f"  URL: {url}")
+    console.print(f"  Priority: {priority}")
+    console.print(f"\nConfig saved to {_display_project_path(project_root, config_path)}")
+
+
+def _catalog_remove(
+    project_root: Path,
+    config_filename: str,
+    missing_config_error: str,
+    read_config_error: str,
+    name: str,
+) -> None:
+    """Remove a named catalog entry from a project catalog configuration."""
+    config_path = project_root / ".specify" / config_filename
+    if not config_path.exists():
+        console.print(f"[red]Error:[/red] {missing_config_error} Nothing to remove.")
+        raise typer.Exit(1)
+
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        console.print(f"[red]Error:[/red] {read_config_error}")
+        raise typer.Exit(1)
+
+    catalogs = config.get("catalogs", [])
+    if not isinstance(catalogs, list):
+        console.print("[red]Error:[/red] Invalid catalog config: 'catalogs' must be a list.")
+        raise typer.Exit(1)
+    original_count = len(catalogs)
+    catalogs = [c for c in catalogs if isinstance(c, dict) and c.get("name") != name]
+    if len(catalogs) == original_count:
+        console.print(f"[red]Error:[/red] Catalog '{name}' not found.")
+        raise typer.Exit(1)
+
+    config["catalogs"] = catalogs
+    config_path.write_text(
+        yaml.dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    console.print(f"[green]✓[/green] Removed catalog '{name}'")
+    if not catalogs:
+        console.print("\n[dim]No catalogs remain in config. Built-in defaults will be used.[/dim]")
+
+
 @integration_app.command("list")
 def integration_list(
     catalog: bool = typer.Option(False, "--catalog", help="Browse full catalog (built-in + community)"),
@@ -1851,30 +2047,9 @@ def integration_uninstall(
     manifest_path = project_root / ".specify" / "integrations" / f"{key}.manifest.json"
     if not manifest_path.exists():
         console.print(f"[yellow]No manifest found for integration '{key}'. Nothing to uninstall.[/yellow]")
-        remaining = [installed for installed in installed_keys if installed != key]
-        new_default = default_key if default_key != key else (remaining[0] if remaining else None)
-        if remaining:
-            if default_key == key and new_default and (new_integration := get_integration(new_default)):
-                raw_options, parsed_options = _resolve_integration_options(
-                    new_integration, current, new_default, None
-                )
-                _set_default_integration_or_exit(
-                    project_root,
-                    current,
-                    new_default,
-                    new_integration,
-                    remaining,
-                    raw_options=raw_options,
-                    parsed_options=parsed_options,
-                )
-            else:
-                _write_integration_json(
-                    project_root, new_default, remaining, _integration_settings(current)
-                )
-        else:
-            _remove_integration_json(project_root)
-        if default_key == key:
-            _clear_init_options_for_integration(project_root, key)
+        _update_integration_state_after_uninstall(
+            project_root, current, default_key, installed_keys, key
+        )
         raise typer.Exit(0)
 
     try:
@@ -1896,31 +2071,9 @@ def integration_uninstall(
     if integration:
         integration.remove_context_section(project_root)
 
-    remaining = [installed for installed in installed_keys if installed != key]
-    new_default = default_key if default_key != key else (remaining[0] if remaining else None)
-    if remaining:
-        if default_key == key and new_default and (new_integration := get_integration(new_default)):
-            raw_options, parsed_options = _resolve_integration_options(
-                new_integration, current, new_default, None
-            )
-            _set_default_integration_or_exit(
-                project_root,
-                current,
-                new_default,
-                new_integration,
-                remaining,
-                raw_options=raw_options,
-                parsed_options=parsed_options,
-            )
-        else:
-            _write_integration_json(
-                project_root, new_default, remaining, _integration_settings(current)
-            )
-    else:
-        _remove_integration_json(project_root)
-
-    if default_key == key:
-        _clear_init_options_for_integration(project_root, key)
+    _update_integration_state_after_uninstall(
+        project_root, current, default_key, installed_keys, key
+    )
 
     name = (integration.config or {}).get("name", key) if integration else key
     console.print(f"\n[green]✓[/green] Integration '{name}' uninstalled")
@@ -3118,51 +3271,14 @@ def preset_catalog_list():
     from .presets import PresetCatalog, PresetValidationError
 
     project_root = _require_specify_project()
-    catalog = PresetCatalog(project_root)
-
-    try:
-        active_catalogs = catalog.get_active_catalogs()
-    except PresetValidationError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1)
-
-    console.print("\n[bold cyan]Active Preset Catalogs:[/bold cyan]\n")
-    for entry in active_catalogs:
-        install_str = (
-            "[green]install allowed[/green]"
-            if entry.install_allowed
-            else "[yellow]discovery only[/yellow]"
-        )
-        console.print(f"  [bold]{entry.name}[/bold] (priority {entry.priority})")
-        if entry.description:
-            console.print(f"     {entry.description}")
-        console.print(f"     URL: {entry.url}")
-        console.print(f"     Install: {install_str}")
-        console.print()
-
-    config_path = project_root / ".specify" / "preset-catalogs.yml"
-    user_config_path = Path.home() / ".specify" / "preset-catalogs.yml"
-    if os.environ.get("SPECKIT_PRESET_CATALOG_URL"):
-        console.print("[dim]Catalog configured via SPECKIT_PRESET_CATALOG_URL environment variable.[/dim]")
-    else:
-        try:
-            proj_loaded = config_path.exists() and catalog._load_catalog_config(config_path) is not None
-        except PresetValidationError:
-            proj_loaded = False
-        if proj_loaded:
-            console.print(f"[dim]Config: {_display_project_path(project_root, config_path)}[/dim]")
-        else:
-            try:
-                user_loaded = user_config_path.exists() and catalog._load_catalog_config(user_config_path) is not None
-            except PresetValidationError:
-                user_loaded = False
-            if user_loaded:
-                console.print("[dim]Config: ~/.specify/preset-catalogs.yml[/dim]")
-            else:
-                console.print("[dim]Using built-in default catalog stack.[/dim]")
-                console.print(
-                    "[dim]Add .specify/preset-catalogs.yml to customize.[/dim]"
-                )
+    _catalog_list(
+        project_root,
+        PresetCatalog,
+        PresetValidationError,
+        "preset-catalogs.yml",
+        "Active Preset Catalogs",
+        "SPECKIT_PRESET_CATALOG_URL",
+    )
 
 
 @preset_catalog_app.command("add")
@@ -3180,57 +3296,18 @@ def preset_catalog_add(
     from .presets import PresetCatalog, PresetValidationError
 
     project_root = _require_specify_project()
-    specify_dir = project_root / ".specify"
-
-    # Validate URL
-    tmp_catalog = PresetCatalog(project_root)
-    try:
-        tmp_catalog._validate_catalog_url(url)
-    except PresetValidationError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1)
-
-    config_path = specify_dir / "preset-catalogs.yml"
-
-    # Load existing config
-    if config_path.exists():
-        try:
-            config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        except Exception as e:
-            config_label = _display_project_path(project_root, config_path)
-            console.print(f"[red]Error:[/red] Failed to read {config_label}: {e}")
-            raise typer.Exit(1)
-    else:
-        config = {}
-
-    catalogs = config.get("catalogs", [])
-    if not isinstance(catalogs, list):
-        console.print("[red]Error:[/red] Invalid catalog config: 'catalogs' must be a list.")
-        raise typer.Exit(1)
-
-    # Check for duplicate name
-    for existing in catalogs:
-        if isinstance(existing, dict) and existing.get("name") == name:
-            console.print(f"[yellow]Warning:[/yellow] A catalog named '{name}' already exists.")
-            console.print("Use 'specify preset catalog remove' first, or choose a different name.")
-            raise typer.Exit(1)
-
-    catalogs.append({
-        "name": name,
-        "url": url,
-        "priority": priority,
-        "install_allowed": install_allowed,
-        "description": description,
-    })
-
-    config["catalogs"] = catalogs
-    config_path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True), encoding="utf-8")
-
-    install_label = "install allowed" if install_allowed else "discovery only"
-    console.print(f"\n[green]✓[/green] Added catalog '[bold]{name}[/bold]' ({install_label})")
-    console.print(f"  URL: {url}")
-    console.print(f"  Priority: {priority}")
-    console.print(f"\nConfig saved to {_display_project_path(project_root, config_path)}")
+    _catalog_add(
+        project_root,
+        PresetCatalog,
+        PresetValidationError,
+        "preset-catalogs.yml",
+        "preset",
+        url,
+        name,
+        priority,
+        install_allowed,
+        description,
+    )
 
 
 @preset_catalog_app.command("remove")
@@ -3239,36 +3316,13 @@ def preset_catalog_remove(
 ):
     """Remove a catalog from .specify/preset-catalogs.yml."""
     project_root = _require_specify_project()
-    specify_dir = project_root / ".specify"
-
-    config_path = specify_dir / "preset-catalogs.yml"
-    if not config_path.exists():
-        console.print("[red]Error:[/red] No preset catalog config found. Nothing to remove.")
-        raise typer.Exit(1)
-
-    try:
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    except Exception:
-        console.print("[red]Error:[/red] Failed to read preset catalog config.")
-        raise typer.Exit(1)
-
-    catalogs = config.get("catalogs", [])
-    if not isinstance(catalogs, list):
-        console.print("[red]Error:[/red] Invalid catalog config: 'catalogs' must be a list.")
-        raise typer.Exit(1)
-    original_count = len(catalogs)
-    catalogs = [c for c in catalogs if isinstance(c, dict) and c.get("name") != name]
-
-    if len(catalogs) == original_count:
-        console.print(f"[red]Error:[/red] Catalog '{name}' not found.")
-        raise typer.Exit(1)
-
-    config["catalogs"] = catalogs
-    config_path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True), encoding="utf-8")
-
-    console.print(f"[green]✓[/green] Removed catalog '{name}'")
-    if not catalogs:
-        console.print("\n[dim]No catalogs remain in config. Built-in defaults will be used.[/dim]")
+    _catalog_remove(
+        project_root,
+        "preset-catalogs.yml",
+        "No preset catalog config found.",
+        "Failed to read preset catalog config.",
+        name,
+    )
 
 
 # ===== Extension Commands =====
@@ -3436,51 +3490,14 @@ def catalog_list():
     from .extensions import ExtensionCatalog, ValidationError
 
     project_root = _require_specify_project()
-    catalog = ExtensionCatalog(project_root)
-
-    try:
-        active_catalogs = catalog.get_active_catalogs()
-    except ValidationError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1)
-
-    console.print("\n[bold cyan]Active Extension Catalogs:[/bold cyan]\n")
-    for entry in active_catalogs:
-        install_str = (
-            "[green]install allowed[/green]"
-            if entry.install_allowed
-            else "[yellow]discovery only[/yellow]"
-        )
-        console.print(f"  [bold]{entry.name}[/bold] (priority {entry.priority})")
-        if entry.description:
-            console.print(f"     {entry.description}")
-        console.print(f"     URL: {entry.url}")
-        console.print(f"     Install: {install_str}")
-        console.print()
-
-    config_path = project_root / ".specify" / "extension-catalogs.yml"
-    user_config_path = Path.home() / ".specify" / "extension-catalogs.yml"
-    if os.environ.get("SPECKIT_CATALOG_URL"):
-        console.print("[dim]Catalog configured via SPECKIT_CATALOG_URL environment variable.[/dim]")
-    else:
-        try:
-            proj_loaded = config_path.exists() and catalog._load_catalog_config(config_path) is not None
-        except ValidationError:
-            proj_loaded = False
-        if proj_loaded:
-            console.print(f"[dim]Config: {_display_project_path(project_root, config_path)}[/dim]")
-        else:
-            try:
-                user_loaded = user_config_path.exists() and catalog._load_catalog_config(user_config_path) is not None
-            except ValidationError:
-                user_loaded = False
-            if user_loaded:
-                console.print("[dim]Config: ~/.specify/extension-catalogs.yml[/dim]")
-            else:
-                console.print("[dim]Using built-in default catalog stack.[/dim]")
-                console.print(
-                    "[dim]Add .specify/extension-catalogs.yml to customize.[/dim]"
-                )
+    _catalog_list(
+        project_root,
+        ExtensionCatalog,
+        ValidationError,
+        "extension-catalogs.yml",
+        "Active Extension Catalogs",
+        "SPECKIT_CATALOG_URL",
+    )
 
 
 @catalog_app.command("add")
@@ -3498,57 +3515,18 @@ def catalog_add(
     from .extensions import ExtensionCatalog, ValidationError
 
     project_root = _require_specify_project()
-    specify_dir = project_root / ".specify"
-
-    # Validate URL
-    tmp_catalog = ExtensionCatalog(project_root)
-    try:
-        tmp_catalog._validate_catalog_url(url)
-    except ValidationError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1)
-
-    config_path = specify_dir / "extension-catalogs.yml"
-
-    # Load existing config
-    if config_path.exists():
-        try:
-            config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        except Exception as e:
-            config_label = _display_project_path(project_root, config_path)
-            console.print(f"[red]Error:[/red] Failed to read {config_label}: {e}")
-            raise typer.Exit(1)
-    else:
-        config = {}
-
-    catalogs = config.get("catalogs", [])
-    if not isinstance(catalogs, list):
-        console.print("[red]Error:[/red] Invalid catalog config: 'catalogs' must be a list.")
-        raise typer.Exit(1)
-
-    # Check for duplicate name
-    for existing in catalogs:
-        if isinstance(existing, dict) and existing.get("name") == name:
-            console.print(f"[yellow]Warning:[/yellow] A catalog named '{name}' already exists.")
-            console.print("Use 'specify extension catalog remove' first, or choose a different name.")
-            raise typer.Exit(1)
-
-    catalogs.append({
-        "name": name,
-        "url": url,
-        "priority": priority,
-        "install_allowed": install_allowed,
-        "description": description,
-    })
-
-    config["catalogs"] = catalogs
-    config_path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True), encoding="utf-8")
-
-    install_label = "install allowed" if install_allowed else "discovery only"
-    console.print(f"\n[green]✓[/green] Added catalog '[bold]{name}[/bold]' ({install_label})")
-    console.print(f"  URL: {url}")
-    console.print(f"  Priority: {priority}")
-    console.print(f"\nConfig saved to {_display_project_path(project_root, config_path)}")
+    _catalog_add(
+        project_root,
+        ExtensionCatalog,
+        ValidationError,
+        "extension-catalogs.yml",
+        "extension",
+        url,
+        name,
+        priority,
+        install_allowed,
+        description,
+    )
 
 
 @catalog_app.command("remove")
@@ -3557,36 +3535,13 @@ def catalog_remove(
 ):
     """Remove a catalog from .specify/extension-catalogs.yml."""
     project_root = _require_specify_project()
-    specify_dir = project_root / ".specify"
-
-    config_path = specify_dir / "extension-catalogs.yml"
-    if not config_path.exists():
-        console.print("[red]Error:[/red] No catalog config found. Nothing to remove.")
-        raise typer.Exit(1)
-
-    try:
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    except Exception:
-        console.print("[red]Error:[/red] Failed to read catalog config.")
-        raise typer.Exit(1)
-
-    catalogs = config.get("catalogs", [])
-    if not isinstance(catalogs, list):
-        console.print("[red]Error:[/red] Invalid catalog config: 'catalogs' must be a list.")
-        raise typer.Exit(1)
-    original_count = len(catalogs)
-    catalogs = [c for c in catalogs if isinstance(c, dict) and c.get("name") != name]
-
-    if len(catalogs) == original_count:
-        console.print(f"[red]Error:[/red] Catalog '{name}' not found.")
-        raise typer.Exit(1)
-
-    config["catalogs"] = catalogs
-    config_path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True), encoding="utf-8")
-
-    console.print(f"[green]✓[/green] Removed catalog '{name}'")
-    if not catalogs:
-        console.print("\n[dim]No catalogs remain in config. Built-in defaults will be used.[/dim]")
+    _catalog_remove(
+        project_root,
+        "extension-catalogs.yml",
+        "No catalog config found.",
+        "Failed to read catalog config.",
+        name,
+    )
 
 
 @extension_app.command("add")
