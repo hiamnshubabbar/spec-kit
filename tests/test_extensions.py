@@ -2594,6 +2594,9 @@ class TestExtensionCatalog:
 
         mock_response = MagicMock()
         mock_response.read.return_value = zip_bytes
+        mock_response.geturl.return_value = (
+            "https://github.com/org/repo/releases/download/v1/test-ext.zip"
+        )
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
 
@@ -3495,6 +3498,7 @@ class TestDownloadExtensionBundled:
 
         mock_response = MagicMock()
         mock_response.read.return_value = b"fake zip data"
+        mock_response.geturl.return_value = "https://example.com/git-2.0.0.zip"
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
 
@@ -3502,6 +3506,35 @@ class TestDownloadExtensionBundled:
              patch.object(urllib.request, "urlopen", return_value=mock_response):
             result = catalog.download_extension("git")
             assert result.name == "git-2.0.0.zip"
+
+    def test_download_extension_rejects_http_redirect(self, temp_dir):
+        """download_extension must reject an https URL that redirects to http."""
+        from unittest.mock import patch, MagicMock
+        import urllib.request
+
+        project_dir = temp_dir / "project"
+        project_dir.mkdir()
+        (project_dir / ".specify").mkdir()
+
+        catalog = ExtensionCatalog(project_dir)
+
+        ext_info = {
+            "name": "Some Extension",
+            "id": "some-ext",
+            "version": "1.0.0",
+            "download_url": "https://example.com/some-ext-1.0.0.zip",
+        }
+
+        mock_response = MagicMock()
+        mock_response.read.return_value = b"fake zip data"
+        mock_response.geturl.return_value = "http://evil.example.com/some-ext-1.0.0.zip"
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch.object(catalog, "get_extension_info", return_value=ext_info), \
+             patch.object(urllib.request, "urlopen", return_value=mock_response):
+            with pytest.raises(ExtensionError, match="non-HTTPS"):
+                catalog.download_extension("some-ext", target_dir=temp_dir)
 
     def test_download_extension_raises_no_url_for_non_bundled(self, temp_dir):
         """download_extension should raise 'no download URL' for non-bundled extensions without URL."""

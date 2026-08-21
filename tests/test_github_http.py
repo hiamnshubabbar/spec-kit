@@ -67,6 +67,31 @@ class TestBuildGitHubRequest:
             req = build_github_request("https://example.com/file")
         assert req.get_header("Authorization") is None
 
+    def test_no_auth_header_over_plaintext_http(self):
+        """Authorization header must NOT be set for plaintext http:// GitHub URLs."""
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}):
+            req = build_github_request("http://github.com/github/spec-kit")
+        assert req.get_header("Authorization") is None
+
+    def test_redirect_downgrading_to_http_strips_auth(self):
+        """A https → http redirect within GitHub hosts must drop credentials."""
+        import io
+        from urllib.request import Request
+
+        from specify_cli._github_http import _StripAuthOnRedirect
+
+        handler = _StripAuthOnRedirect()
+        req = Request(
+            "https://github.com/github/spec-kit",
+            headers={"Authorization": "Bearer test-token"},
+        )
+        new_req = handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", {}, "http://codeload.github.com/asset"
+        )
+        assert new_req is not None
+        assert new_req.headers.get("Authorization") is None
+        assert new_req.unredirected_hdrs.get("Authorization") is None
+
     def test_no_auth_header_when_no_token(self):
         """No Authorization header when no token is set in environment."""
         with patch.dict(os.environ, {}, clear=True):

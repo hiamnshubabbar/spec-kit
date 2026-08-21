@@ -1912,6 +1912,8 @@ class ExtensionCatalog:
         # Fetch from network
         try:
             with self._open_url(entry.url, timeout=10) as response:
+                # Redirects must not downgrade the transport (e.g. https -> http)
+                self._validate_catalog_url(response.geturl())
                 catalog_data = json.loads(response.read())
 
             if "schema_version" not in catalog_data or "extensions" not in catalog_data:
@@ -2028,6 +2030,8 @@ class ExtensionCatalog:
             import urllib.error
 
             with self._open_url(catalog_url, timeout=10) as response:
+                # Redirects must not downgrade the transport (e.g. https -> http)
+                self._validate_catalog_url(response.geturl())
                 catalog_data = json.loads(response.read())
 
             # Validate catalog structure
@@ -2178,6 +2182,15 @@ class ExtensionCatalog:
         # Download the ZIP file
         try:
             with self._open_url(download_url, timeout=60) as response:
+                final_url = response.geturl()
+                final_parsed = urlparse(final_url)
+                final_localhost = final_parsed.hostname in ("localhost", "127.0.0.1", "::1")
+                if final_parsed.scheme != "https" and not (
+                    final_parsed.scheme == "http" and final_localhost
+                ):
+                    raise ExtensionError(
+                        f"Extension download redirected to a non-HTTPS URL: {final_url}"
+                    )
                 zip_data = response.read()
 
             zip_path.write_bytes(zip_data)
