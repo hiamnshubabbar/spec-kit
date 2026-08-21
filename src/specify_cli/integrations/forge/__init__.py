@@ -104,29 +104,15 @@ class ForgeIntegration(MarkdownIntegration):
         Extends MarkdownIntegration.setup() to inject Forge-specific transformations
         after standard template processing.
         """
-        templates = self.list_command_templates()
-        if not templates:
-            return []
-
-        project_root_resolved = project_root.resolve()
-        if manifest.project_root != project_root_resolved:
-            raise ValueError(
-                f"manifest.project_root ({manifest.project_root}) does not match "
-                f"project_root ({project_root_resolved})"
-            )
-
-        dest = self.commands_dest(project_root).resolve()
-        try:
-            dest.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Integration destination {dest} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
-        dest.mkdir(parents=True, exist_ok=True)
+        templates, _, dest = self._prepare_setup(
+            project_root,
+            manifest,
+            self.commands_dest(project_root),
+            mkdir=True,
+        )
 
         script_type = opts.get("script_type", "sh")
-        arg_placeholder = self.registrar_config.get("args", "{{parameters}}")
+        arg_placeholder = self._arg_placeholder("{{parameters}}")
         created: list[Path] = []
 
         for src_file in templates:

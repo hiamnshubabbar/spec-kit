@@ -95,26 +95,12 @@ class GenericIntegration(MarkdownIntegration):
         """Install commands to the user-provided commands directory."""
         commands_dir = self._resolve_commands_dir(parsed_options, opts)
 
-        templates = self.list_command_templates()
-        if not templates:
-            return []
-
-        project_root_resolved = project_root.resolve()
-        if manifest.project_root != project_root_resolved:
-            raise ValueError(
-                f"manifest.project_root ({manifest.project_root}) does not match "
-                f"project_root ({project_root_resolved})"
-            )
-
-        dest = (project_root / commands_dir).resolve()
-        try:
-            dest.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Integration destination {dest} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
-        dest.mkdir(parents=True, exist_ok=True)
+        templates, _, dest = self._prepare_setup(
+            project_root,
+            manifest,
+            project_root / commands_dir,
+            mkdir=True,
+        )
 
         script_type = opts.get("script_type", "sh")
         arg_placeholder = "$ARGUMENTS"

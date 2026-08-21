@@ -287,25 +287,7 @@ class CopilotIntegration(IntegrationBase):
         if not skill_name:
             return content
 
-        # Inject mode: before the closing --- of frontmatter
-        out: list[str] = []
-        dash_count = 0
-        injected = False
-        for line in lines:
-            stripped = line.rstrip("\n\r")
-            if stripped == "---":
-                dash_count += 1
-                if dash_count == 2 and not injected:
-                    if line.endswith("\r\n"):
-                        eol = "\r\n"
-                    elif line.endswith("\n"):
-                        eol = "\n"
-                    else:
-                        eol = ""
-                    out.append(f"mode: {skill_name}{eol}")
-                    injected = True
-            out.append(line)
-        return "".join(out)
+        return SkillsIntegration._inject_frontmatter_flag(content, "mode", skill_name)
 
     def setup(
         self,
@@ -345,20 +327,19 @@ class CopilotIntegration(IntegrationBase):
         if not templates:
             return []
 
-        dest = self.commands_dest(project_root)
-        dest_resolved = dest.resolve()
-        try:
-            dest_resolved.relative_to(project_root_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"Integration destination {dest_resolved} escapes "
-                f"project root {project_root_resolved}"
-            ) from exc
-        dest.mkdir(parents=True, exist_ok=True)
+        _, _, dest = self._prepare_setup(
+            project_root,
+            manifest,
+            self.commands_dest(project_root),
+            mkdir=True,
+            mkdir_resolved=False,
+            templates=templates,
+            validate_manifest=False,
+        )
         created: list[Path] = []
 
         script_type = opts.get("script_type", "sh")
-        arg_placeholder = self.registrar_config.get("args", "$ARGUMENTS")
+        arg_placeholder = self._arg_placeholder("$ARGUMENTS")
 
         # 1. Process and write command files as .agent.md
         for src_file in templates:
@@ -418,23 +399,12 @@ class CopilotIntegration(IntegrationBase):
             helper, project_root, manifest, parsed_options, **opts
         )
 
-        # Post-process generated skill files with Copilot-specific frontmatter
-        skills_dir = helper.skills_dest(project_root).resolve()
-        for path in created:
-            try:
-                path.resolve().relative_to(skills_dir)
-            except ValueError:
-                continue
-            if path.name != "SKILL.md":
-                continue
-
-            content = path.read_text(encoding="utf-8")
-            updated = self.post_process_skill_content(content)
-            if updated != content:
-                path.write_bytes(updated.encode("utf-8"))
-                self.record_file_in_manifest(path, project_root, manifest)
-
-        return created
+        return helper._post_process_created_skills(
+            created,
+            project_root,
+            manifest,
+            extra_transform=lambda content, _path: self.post_process_skill_content(content),
+        )
 
     def _vscode_settings_path(self) -> Path | None:
         """Return path to the bundled vscode-settings.json template."""

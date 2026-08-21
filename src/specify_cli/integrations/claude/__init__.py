@@ -123,43 +123,6 @@ class ClaudeIntegration(SkillsIntegration):
         )
 
     @staticmethod
-    def _inject_frontmatter_flag(content: str, key: str, value: str = "true") -> str:
-        """Insert ``key: value`` before the closing ``---`` if not already present."""
-        lines = content.splitlines(keepends=True)
-
-        # Pre-scan: bail out if already present in frontmatter
-        dash_count = 0
-        for line in lines:
-            stripped = line.rstrip("\n\r")
-            if stripped == "---":
-                dash_count += 1
-                if dash_count == 2:
-                    break
-                continue
-            if dash_count == 1 and stripped.startswith(f"{key}:"):
-                return content
-
-        # Inject before the closing --- of frontmatter
-        out: list[str] = []
-        dash_count = 0
-        injected = False
-        for line in lines:
-            stripped = line.rstrip("\n\r")
-            if stripped == "---":
-                dash_count += 1
-                if dash_count == 2 and not injected:
-                    if line.endswith("\r\n"):
-                        eol = "\r\n"
-                    elif line.endswith("\n"):
-                        eol = "\n"
-                    else:
-                        eol = ""
-                    out.append(f"{key}: {value}{eol}")
-                    injected = True
-            out.append(line)
-        return "".join(out)
-
-    @staticmethod
     def _inject_hook_command_note(content: str) -> str:
         """Insert a dot-to-hyphen note before each hook output instruction.
 
@@ -196,6 +159,17 @@ class ClaudeIntegration(SkillsIntegration):
         updated = self._inject_hook_command_note(updated)
         return updated
 
+    @staticmethod
+    def _inject_argument_hint_for_skill(content: str, path: Path) -> str:
+        skill_dir_name = path.parent.name
+        stem = skill_dir_name
+        if stem.startswith("speckit-"):
+            stem = stem[len("speckit-"):]
+        hint = ARGUMENT_HINTS.get(stem, "")
+        if hint:
+            return ClaudeIntegration.inject_argument_hint(content, hint)
+        return content
+
     def setup(
         self,
         project_root: Path,
@@ -206,34 +180,9 @@ class ClaudeIntegration(SkillsIntegration):
         """Install Claude skills, then inject Claude-specific flags and argument-hints."""
         created = super().setup(project_root, manifest, parsed_options, **opts)
 
-        # Post-process generated skill files
-        skills_dir = self.skills_dest(project_root).resolve()
-
-        for path in created:
-            # Only touch SKILL.md files under the skills directory
-            try:
-                path.resolve().relative_to(skills_dir)
-            except ValueError:
-                continue
-            if path.name != "SKILL.md":
-                continue
-
-            content_bytes = path.read_bytes()
-            content = content_bytes.decode("utf-8")
-
-            updated = self.post_process_skill_content(content)
-
-            # Inject argument-hint if available for this skill
-            skill_dir_name = path.parent.name  # e.g. "speckit-plan"
-            stem = skill_dir_name
-            if stem.startswith("speckit-"):
-                stem = stem[len("speckit-"):]
-            hint = ARGUMENT_HINTS.get(stem, "")
-            if hint:
-                updated = self.inject_argument_hint(updated, hint)
-
-            if updated != content:
-                path.write_bytes(updated.encode("utf-8"))
-                self.record_file_in_manifest(path, project_root, manifest)
-
-        return created
+        return self._post_process_created_skills(
+            created,
+            project_root,
+            manifest,
+            extra_transform=self._inject_argument_hint_for_skill,
+        )

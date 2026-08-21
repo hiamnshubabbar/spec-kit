@@ -14,6 +14,11 @@ class TestGooseIntegration(YamlIntegrationTests):
     REGISTRAR_DIR = ".goose/recipes"
     CONTEXT_FILE = "AGENTS.md"
 
+    def test_build_exec_args_is_not_supported(self):
+        integration = get_integration("goose")
+        assert integration is not None
+        assert integration.build_exec_args("p", model="m") is None
+
     def test_setup_declares_args_parameter_for_args_prompt(self, tmp_path):
         # “If a generated Goose recipe uses {{args}} in its prompt, it
         # must declare a corresponding args parameter.”

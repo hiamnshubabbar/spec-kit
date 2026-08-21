@@ -28,6 +28,13 @@ from packaging import version as pkg_version
 from packaging.specifiers import SpecifierSet, InvalidSpecifier
 
 from .extensions import REINSTALL_COMMAND, ExtensionRegistry, normalize_priority
+from .catalogs import (
+    get_url_cache_paths,
+    is_cache_fresh,
+    make_request,
+    open_url,
+    resolve_active_catalogs,
+)
 
 
 def _substitute_core_template(
@@ -1849,15 +1856,13 @@ class PresetCatalog:
 
         Delegates to :func:`specify_cli.authentication.http.build_request`.
         """
-        from specify_cli.authentication.http import build_request
-        return build_request(url)
+        return make_request(url)
 
     def _open_url(self, url: str, timeout: int = 10):
         """Open a URL with provider-based auth, trying each configured provider.
 
         Delegates to :func:`specify_cli.authentication.http.open_url`.
         """
-        from specify_cli.authentication.http import open_url
         return open_url(url, timeout)
 
     def _load_catalog_config(self, config_path: Path) -> Optional[List[PresetCatalogEntry]]:
@@ -1940,39 +1945,34 @@ class PresetCatalog:
         Raises:
             PresetValidationError: If a catalog URL is invalid
         """
-        import sys
-
-        # 1. SPECKIT_PRESET_CATALOG_URL env var replaces all defaults
-        if env_value := os.environ.get("SPECKIT_PRESET_CATALOG_URL"):
-            catalog_url = env_value.strip()
-            self._validate_catalog_url(catalog_url)
-            if catalog_url != self.DEFAULT_CATALOG_URL:
-                if not getattr(self, "_non_default_catalog_warning_shown", False):
-                    print(
-                        "Warning: Using non-default preset catalog. "
-                        "Only use catalogs from sources you trust.",
-                        file=sys.stderr,
-                    )
-                    self._non_default_catalog_warning_shown = True
-            return [PresetCatalogEntry(url=catalog_url, name="custom", priority=1, install_allowed=True, description="Custom catalog via SPECKIT_PRESET_CATALOG_URL")]
-
-        # 2. Project-level config overrides all defaults
-        project_config_path = self.project_root / ".specify" / "preset-catalogs.yml"
-        catalogs = self._load_catalog_config(project_config_path)
-        if catalogs is not None:
-            return catalogs
-
-        # 3. User-level config
-        user_config_path = Path.home() / ".specify" / "preset-catalogs.yml"
-        catalogs = self._load_catalog_config(user_config_path)
-        if catalogs is not None:
-            return catalogs
-
-        # 4. Built-in default stack
-        return [
-            PresetCatalogEntry(url=self.DEFAULT_CATALOG_URL, name="default", priority=1, install_allowed=True, description="Built-in catalog of installable presets"),
-            PresetCatalogEntry(url=self.COMMUNITY_CATALOG_URL, name="community", priority=2, install_allowed=False, description="Community-contributed presets (discovery only)"),
-        ]
+        return resolve_active_catalogs(
+            self,
+            env_var="SPECKIT_PRESET_CATALOG_URL",
+            default_url=self.DEFAULT_CATALOG_URL,
+            config_filename="preset-catalogs.yml",
+            entry_class=PresetCatalogEntry,
+            warning=(
+                "Warning: Using non-default preset catalog. "
+                "Only use catalogs from sources you trust."
+            ),
+            custom_description="Custom catalog via SPECKIT_PRESET_CATALOG_URL",
+            builtins=[
+                PresetCatalogEntry(
+                    url=self.DEFAULT_CATALOG_URL,
+                    name="default",
+                    priority=1,
+                    install_allowed=True,
+                    description="Built-in catalog of installable presets",
+                ),
+                PresetCatalogEntry(
+                    url=self.COMMUNITY_CATALOG_URL,
+                    name="community",
+                    priority=2,
+                    install_allowed=False,
+                    description="Community-contributed presets (discovery only)",
+                ),
+            ],
+        )
 
     def get_catalog_url(self) -> str:
         """Get the primary catalog URL.
@@ -1995,12 +1995,12 @@ class PresetCatalog:
         Returns:
             Tuple of (cache_file_path, cache_metadata_path)
         """
-        if url == self.DEFAULT_CATALOG_URL:
-            return self.cache_file, self.cache_metadata_file
-        url_hash = hashlib.sha256(url.encode()).hexdigest()[:16]
-        return (
-            self.cache_dir / f"catalog-{url_hash}.json",
-            self.cache_dir / f"catalog-{url_hash}-metadata.json",
+        return get_url_cache_paths(
+            self.cache_dir,
+            url,
+            default_url=self.DEFAULT_CATALOG_URL,
+            legacy_cache_file=self.cache_file,
+            legacy_metadata_file=self.cache_metadata_file,
         )
 
     def _is_url_cache_valid(self, url: str) -> bool:
@@ -2008,17 +2008,7 @@ class PresetCatalog:
         cache_file, metadata_file = self._get_cache_paths(url)
         if not cache_file.exists() or not metadata_file.exists():
             return False
-        try:
-            metadata = json.loads(metadata_file.read_text())
-            cached_at = datetime.fromisoformat(metadata.get("cached_at", ""))
-            if cached_at.tzinfo is None:
-                cached_at = cached_at.replace(tzinfo=timezone.utc)
-            age_seconds = (
-                datetime.now(timezone.utc) - cached_at
-            ).total_seconds()
-            return age_seconds < self.CACHE_DURATION
-        except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-            return False
+        return is_cache_fresh(metadata_file, self.CACHE_DURATION)
 
     def _fetch_single_catalog(self, entry: PresetCatalogEntry, force_refresh: bool = False) -> Dict[str, Any]:
         """Fetch a single catalog with per-URL caching.
@@ -2099,17 +2089,7 @@ class PresetCatalog:
         if not self.cache_file.exists() or not self.cache_metadata_file.exists():
             return False
 
-        try:
-            metadata = json.loads(self.cache_metadata_file.read_text())
-            cached_at = datetime.fromisoformat(metadata.get("cached_at", ""))
-            if cached_at.tzinfo is None:
-                cached_at = cached_at.replace(tzinfo=timezone.utc)
-            age_seconds = (
-                datetime.now(timezone.utc) - cached_at
-            ).total_seconds()
-            return age_seconds < self.CACHE_DURATION
-        except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-            return False
+        return is_cache_fresh(self.cache_metadata_file, self.CACHE_DURATION)
 
     def fetch_catalog(self, force_refresh: bool = False) -> Dict[str, Any]:
         """Fetch preset catalog from URL or cache.
