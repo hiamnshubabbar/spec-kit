@@ -137,9 +137,17 @@ class IntegrationBase(ABC):
         non-interactively using this integration's CLI tool, or ``None``
         if the integration does not support CLI dispatch.
 
-        Subclasses for CLI-based integrations should override this.
+        Subclasses may override this when their CLI uses a different command
+        shape.
         """
-        return None
+        if not self.config or not self.config.get("requires_cli"):
+            return None
+        args = [self.key, "-p", prompt]
+        if model:
+            args.extend([self.model_flag, model])
+        if output_json:
+            args.extend(["--output-format", "json"])
+        return args
 
     def build_command_invocation(self, command_name: str, args: str = "") -> str:
         """Build the native slash-command invocation for a Spec Kit command.
