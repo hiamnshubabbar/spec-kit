@@ -24,6 +24,13 @@ import pathspec
 import yaml
 from packaging import version as pkg_version
 from packaging.specifiers import SpecifierSet, InvalidSpecifier
+from .catalogs import (
+    get_url_cache_paths,
+    is_cache_fresh,
+    make_request,
+    open_url,
+    resolve_active_catalogs,
+)
 
 _FALLBACK_CORE_COMMAND_NAMES = frozenset({
     "analyze",
@@ -1711,15 +1718,13 @@ class ExtensionCatalog:
 
         Delegates to :func:`specify_cli.authentication.http.build_request`.
         """
-        from specify_cli.authentication.http import build_request
-        return build_request(url)
+        return make_request(url)
 
     def _open_url(self, url: str, timeout: int = 10):
         """Open a URL with provider-based auth, trying each configured provider.
 
         Delegates to :func:`specify_cli.authentication.http.open_url`.
         """
-        from specify_cli.authentication.http import open_url
         return open_url(url, timeout)
 
     def _load_catalog_config(self, config_path: Path) -> Optional[List[CatalogEntry]]:
@@ -1812,39 +1817,34 @@ class ExtensionCatalog:
         Raises:
             ValidationError: If a catalog URL is invalid
         """
-        import sys
-
-        # 1. SPECKIT_CATALOG_URL env var replaces all defaults for backward compat
-        if env_value := os.environ.get("SPECKIT_CATALOG_URL"):
-            catalog_url = env_value.strip()
-            self._validate_catalog_url(catalog_url)
-            if catalog_url != self.DEFAULT_CATALOG_URL:
-                if not getattr(self, "_non_default_catalog_warning_shown", False):
-                    print(
-                        "Warning: Using non-default extension catalog. "
-                        "Only use catalogs from sources you trust.",
-                        file=sys.stderr,
-                    )
-                    self._non_default_catalog_warning_shown = True
-            return [CatalogEntry(url=catalog_url, name="custom", priority=1, install_allowed=True, description="Custom catalog via SPECKIT_CATALOG_URL")]
-
-        # 2. Project-level config overrides all defaults
-        project_config_path = self.project_root / ".specify" / "extension-catalogs.yml"
-        catalogs = self._load_catalog_config(project_config_path)
-        if catalogs is not None:
-            return catalogs
-
-        # 3. User-level config
-        user_config_path = Path.home() / ".specify" / "extension-catalogs.yml"
-        catalogs = self._load_catalog_config(user_config_path)
-        if catalogs is not None:
-            return catalogs
-
-        # 4. Built-in default stack
-        return [
-            CatalogEntry(url=self.DEFAULT_CATALOG_URL, name="default", priority=1, install_allowed=True, description="Built-in catalog of installable extensions"),
-            CatalogEntry(url=self.COMMUNITY_CATALOG_URL, name="community", priority=2, install_allowed=False, description="Community-contributed extensions (discovery only)"),
-        ]
+        return resolve_active_catalogs(
+            self,
+            env_var="SPECKIT_CATALOG_URL",
+            default_url=self.DEFAULT_CATALOG_URL,
+            config_filename="extension-catalogs.yml",
+            entry_class=CatalogEntry,
+            warning=(
+                "Warning: Using non-default extension catalog. "
+                "Only use catalogs from sources you trust."
+            ),
+            custom_description="Custom catalog via SPECKIT_CATALOG_URL",
+            builtins=[
+                {
+                    "url": self.DEFAULT_CATALOG_URL,
+                    "name": "default",
+                    "priority": 1,
+                    "install_allowed": True,
+                    "description": "Built-in catalog of installable extensions",
+                },
+                {
+                    "url": self.COMMUNITY_CATALOG_URL,
+                    "name": "community",
+                    "priority": 2,
+                    "install_allowed": False,
+                    "description": "Community-contributed extensions (discovery only)",
+                },
+            ],
+        )
 
     def get_catalog_url(self) -> str:
         """Get the primary catalog URL.
@@ -1886,21 +1886,16 @@ class ExtensionCatalog:
             cache_meta_file = self.cache_metadata_file
             is_valid = not force_refresh and self.is_cache_valid()
         else:
-            url_hash = hashlib.sha256(entry.url.encode()).hexdigest()[:16]
-            cache_file = self.cache_dir / f"catalog-{url_hash}.json"
-            cache_meta_file = self.cache_dir / f"catalog-{url_hash}-metadata.json"
+            cache_file, cache_meta_file = get_url_cache_paths(
+                self.cache_dir,
+                entry.url,
+                default_url=self.DEFAULT_CATALOG_URL,
+                legacy_cache_file=self.cache_file,
+                legacy_metadata_file=self.cache_metadata_file,
+            )
             is_valid = False
             if not force_refresh and cache_file.exists() and cache_meta_file.exists():
-                try:
-                    metadata = json.loads(cache_meta_file.read_text())
-                    cached_at = datetime.fromisoformat(metadata.get("cached_at", ""))
-                    if cached_at.tzinfo is None:
-                        cached_at = cached_at.replace(tzinfo=timezone.utc)
-                    age = (datetime.now(timezone.utc) - cached_at).total_seconds()
-                    is_valid = age < self.CACHE_DURATION
-                except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-                    # If metadata is invalid or missing expected fields, treat cache as invalid
-                    pass
+                is_valid = is_cache_fresh(cache_meta_file, self.CACHE_DURATION)
 
         # Use cache if valid
         if is_valid:
@@ -1991,16 +1986,7 @@ class ExtensionCatalog:
         """
         if not self.cache_file.exists() or not self.cache_metadata_file.exists():
             return False
-
-        try:
-            metadata = json.loads(self.cache_metadata_file.read_text())
-            cached_at = datetime.fromisoformat(metadata.get("cached_at", ""))
-            if cached_at.tzinfo is None:
-                cached_at = cached_at.replace(tzinfo=timezone.utc)
-            age_seconds = (datetime.now(timezone.utc) - cached_at).total_seconds()
-            return age_seconds < self.CACHE_DURATION
-        except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-            return False
+        return is_cache_fresh(self.cache_metadata_file, self.CACHE_DURATION)
 
     def fetch_catalog(self, force_refresh: bool = False) -> Dict[str, Any]:
         """Fetch extension catalog from URL or cache.

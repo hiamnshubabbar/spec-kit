@@ -8,11 +8,108 @@ domain-specific validation behavior.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, Callable, ClassVar, Iterable
 
 import yaml
+
+
+def make_request(url: str):
+    """Build an authenticated urllib request for *url*."""
+    from specify_cli.authentication.http import build_request
+
+    return build_request(url)
+
+
+def open_url(url: str, timeout: int = 10):
+    """Open an authenticated URL."""
+    from specify_cli.authentication.http import open_url as _open_url
+
+    return _open_url(url, timeout)
+
+
+def is_cache_fresh(metadata_path: Path, max_age: float) -> bool:
+    """Return whether metadata contains a timestamp within *max_age* seconds."""
+    if not metadata_path.exists():
+        return False
+    try:
+        metadata = json.loads(metadata_path.read_text())
+        cached_at = datetime.fromisoformat(metadata.get("cached_at", ""))
+        if cached_at.tzinfo is None:
+            cached_at = cached_at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - cached_at).total_seconds()
+        return age < max_age
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
+        return False
+
+
+def get_url_cache_paths(
+    cache_dir: Path,
+    url: str,
+    *,
+    default_url: str,
+    legacy_cache_file: Path,
+    legacy_metadata_file: Path,
+    prefix: str = "catalog",
+    metadata_suffix: str = "metadata",
+) -> tuple[Path, Path]:
+    """Return legacy or URL-hashed cache paths for a catalog URL."""
+    if url == default_url:
+        return legacy_cache_file, legacy_metadata_file
+    url_hash = hashlib.sha256(url.encode()).hexdigest()[:16]
+    return (
+        cache_dir / f"{prefix}-{url_hash}.json",
+        cache_dir / f"{prefix}-{url_hash}-{metadata_suffix}.json",
+    )
+
+
+def resolve_active_catalogs(
+    manager: Any,
+    *,
+    env_var: str,
+    default_url: str,
+    config_filename: str,
+    entry_class: type,
+    warning: str,
+    custom_description: str,
+    builtins: Iterable[dict[str, Any]],
+) -> list[Any]:
+    """Resolve a catalog stack from environment, project, user, or defaults."""
+    if env_value := os.environ.get(env_var):
+        catalog_url = env_value.strip()
+        manager._validate_catalog_url(catalog_url)
+        if catalog_url != default_url and not getattr(
+            manager, "_non_default_catalog_warning_shown", False
+        ):
+            print(warning, file=sys.stderr)
+            manager._non_default_catalog_warning_shown = True
+        return [
+            entry_class(
+                url=catalog_url,
+                name="custom",
+                priority=1,
+                install_allowed=True,
+                description=custom_description,
+            )
+        ]
+
+    project_config = manager.project_root / ".specify" / config_filename
+    entries = manager._load_catalog_config(project_config)
+    if entries is not None:
+        return entries
+
+    user_config = Path.home() / ".specify" / config_filename
+    entries = manager._load_catalog_config(user_config)
+    if entries is not None:
+        return entries
+
+    return [entry_class(**entry) for entry in builtins]
 
 
 @dataclass
