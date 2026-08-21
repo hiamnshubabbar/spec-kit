@@ -550,6 +550,30 @@ class TestAuthenticatedHttp:
         req = build_request("https://evil.example.com/file")
         assert "Authorization" not in req.headers
 
+    def test_build_request_no_auth_over_plaintext_http(self, monkeypatch):
+        from specify_cli.authentication.http import build_request
+        monkeypatch.setenv("GH_TOKEN", "my-token")
+        self._set_config(monkeypatch, [_github_entry()])
+        req = build_request("http://github.com/org/repo")
+        assert "Authorization" not in req.headers
+
+    def test_build_request_attaches_auth_over_loopback_http(self, monkeypatch):
+        from specify_cli.authentication.http import build_request
+        monkeypatch.setenv("GH_TOKEN", "my-token")
+        self._set_config(
+            monkeypatch,
+            [
+                AuthConfigEntry(
+                    hosts=("localhost",),
+                    provider="github",
+                    auth="bearer",
+                    token_env="GH_TOKEN",
+                )
+            ],
+        )
+        req = build_request("http://localhost:8080/catalog.json")
+        assert req.get_header("Authorization") == "Bearer my-token"
+
     def test_build_request_no_auth_when_no_config(self, monkeypatch):
         from specify_cli.authentication.http import build_request
         self._set_config(monkeypatch, [])
@@ -780,6 +804,19 @@ class TestRedirectStripping:
         req = Request("https://github.com/org/repo", headers={"Authorization": "Bearer tok"})
         new_req = handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {},
                                            "https://objects.githubusercontent.com/asset")
+        assert new_req is not None
+        assert new_req.headers.get("Authorization") is None
+        assert new_req.unredirected_hdrs.get("Authorization") is None
+
+    def test_redirect_downgrading_to_http_strips_auth(self):
+        """A same-host https → http redirect must not carry credentials."""
+        from specify_cli.authentication.http import _StripAuthOnRedirect
+        from urllib.request import Request
+        import io
+        handler = _StripAuthOnRedirect(("github.com",))
+        req = Request("https://github.com/org/repo", headers={"Authorization": "Bearer tok"})
+        new_req = handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {},
+                                           "http://github.com/org/repo")
         assert new_req is not None
         assert new_req.headers.get("Authorization") is None
         assert new_req.unredirected_hdrs.get("Authorization") is None

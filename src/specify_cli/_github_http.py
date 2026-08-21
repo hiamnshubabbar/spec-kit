@@ -23,13 +23,23 @@ GITHUB_HOSTS = frozenset({
 })
 
 
+def _is_authorized_target(url: str) -> bool:
+    """Return True when *url* is an HTTPS request to a GitHub-owned host."""
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() in GITHUB_HOSTS
+    )
+
+
 def build_github_request(url: str) -> urllib.request.Request:
     """Build a urllib Request, adding a GitHub auth header when available.
 
     Reads GITHUB_TOKEN or GH_TOKEN from the environment and attaches an
-    ``Authorization: Bearer <value>`` header when the target hostname is one
-    of the known GitHub-owned domains. Non-GitHub URLs are returned as plain
-    requests so credentials are never leaked to third-party hosts.
+    ``Authorization: Bearer <value>`` header when the target is an HTTPS URL
+    on one of the known GitHub-owned domains. Plaintext HTTP and non-GitHub
+    URLs are returned as plain requests so credentials are never leaked to
+    third-party hosts or sent unencrypted.
 
     Raises:
         ValueError: If ``url`` is empty or whitespace-only.
@@ -48,8 +58,7 @@ def build_github_request(url: str) -> urllib.request.Request:
     github_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
     gh_token = (os.environ.get("GH_TOKEN") or "").strip()
     token = github_token or gh_token or None
-    hostname = parsed.hostname.lower()
-    if token and hostname in GITHUB_HOSTS:
+    if token and _is_authorized_target(url):
         headers["Authorization"] = f"Bearer {token}"
     return urllib.request.Request(url, headers=headers)
 
@@ -59,15 +68,15 @@ class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
 
     Prevents token leakage to CDNs or other third-party hosts that GitHub
     may redirect to (e.g. S3 for release asset downloads, objects.githubusercontent.com).
-    Auth is preserved as long as the redirect target remains within GITHUB_HOSTS.
+    Auth is preserved as long as the redirect target is an HTTPS URL within
+    GITHUB_HOSTS.
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         original_auth = req.get_header("Authorization")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
-            hostname = (urlparse(newurl).hostname or "").lower()
-            if hostname in GITHUB_HOSTS:
+            if _is_authorized_target(newurl):
                 if original_auth:
                     new_req.add_unredirected_header("Authorization", original_auth)
             else:

@@ -56,6 +56,21 @@ def _hostname_in_hosts(hostname: str, hosts: tuple[str, ...]) -> bool:
     return any(p == hostname or fnmatch(hostname, p) for p in hosts)
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_transport_secure(url: str) -> bool:
+    """Return True when credentials may safely be sent to *url*.
+
+    Only ``https`` qualifies, with ``http`` permitted for loopback hosts so
+    local development servers keep working.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
 class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
     """Drop ``Authorization`` when a redirect leaves the entry's declared hosts."""
 
@@ -71,7 +86,7 @@ class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
             hostname = (urlparse(newurl).hostname or "").lower()
-            if _hostname_in_hosts(hostname, self._hosts):
+            if _hostname_in_hosts(hostname, self._hosts) and is_transport_secure(newurl):
                 if original_auth:
                     new_req.add_unredirected_header("Authorization", original_auth)
             else:
@@ -91,7 +106,7 @@ def build_request(url: str, extra_headers: dict[str, str] | None = None) -> urll
         # Strip Authorization from extra_headers to prevent bypass
         headers.update({k: v for k, v in extra_headers.items() if k.lower() != "authorization"})
     # Auth headers applied last — cannot be overridden by extra_headers
-    entries = find_entries_for_url(url, _load_config())
+    entries = find_entries_for_url(url, _load_config()) if is_transport_secure(url) else []
     for entry in entries:
         provider = get_provider(entry.provider)
         if provider is None:
@@ -113,8 +128,11 @@ def open_url(url: str, timeout: int = 10, extra_headers: dict[str, str] | None =
     5. Non-auth errors (404, 500, network) raise immediately.
 
     *extra_headers* (e.g. ``Accept``) are merged into every attempt.
+
+    Credentials are only attached over a secure transport (``https``, or
+    ``http`` to a loopback host); other URLs are fetched unauthenticated.
     """
-    entries = find_entries_for_url(url, _load_config())
+    entries = find_entries_for_url(url, _load_config()) if is_transport_secure(url) else []
 
     def _make_req(auth_headers: dict[str, str]) -> urllib.request.Request:
         merged = {}
